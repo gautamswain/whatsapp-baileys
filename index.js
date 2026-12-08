@@ -1,4 +1,12 @@
-const { default: makeWASocket, initAuthCreds, BufferJSON, proto } = require('@whiskeysockets/baileys');
+const {
+  default: makeWASocket,
+  initAuthCreds,
+  BufferJSON,
+  proto,
+  DisconnectReason,
+  fetchLatestBaileysVersion,
+  Browsers
+} = require('@whiskeysockets/baileys');
 const { createClient } = require('@libsql/client');
 const express = require('express');
 
@@ -12,6 +20,12 @@ const turso = createClient({
   authToken: process.env.TURSO_AUTH_TOKEN,
 });
 
+async function clearTursoSession() {
+  await turso.execute(`CREATE TABLE IF NOT EXISTS wa_session (id TEXT PRIMARY KEY, data TEXT)`);
+  await turso.execute(`DELETE FROM wa_session`);
+  console.log('Cleared wa_session table in Turso.');
+}
+
 async function useTursoAuthState() {
   await turso.execute(`CREATE TABLE IF NOT EXISTS wa_session (id TEXT PRIMARY KEY, data TEXT)`);
 
@@ -24,6 +38,13 @@ async function useTursoAuthState() {
     await turso.execute({
       sql: 'INSERT OR REPLACE INTO wa_session (id, data) VALUES (?, ?)',
       args: [id, JSON.stringify(data, BufferJSON.replacer)],
+    });
+  };
+
+  const removeData = async (id) => {
+    await turso.execute({
+      sql: 'DELETE FROM wa_session WHERE id = ?',
+      args: [id],
     });
   };
 
@@ -47,7 +68,11 @@ async function useTursoAuthState() {
           for (const category in data) {
             for (const id in data[category]) {
               const value = data[category][id];
-              if (value) await writeData(`${category}-${id}`, value);
+              if (value) {
+                await writeData(`${category}-${id}`, value);
+              } else {
+                await removeData(`${category}-${id}`);
+              }
             }
           }
         },
@@ -60,32 +85,76 @@ async function useTursoAuthState() {
 let sock;
 let isConnected = false;
 let latestQR = null;
+let failCount = 0;
 
 async function startWhatsApp() {
-  const { state, saveCreds } = await useTursoAuthState();
-  sock = makeWASocket({ auth: state });
+  try {
+    const { state, saveCreds } = await useTursoAuthState();
+    const { version } = await fetchLatestBaileysVersion();
 
-  sock.ev.on('creds.update', saveCreds);
-  sock.ev.on('connection.update', ({ connection, qr }) => {
-    if (qr) {
-      latestQR = qr;
-      console.log('New QR generated. Open /qr in browser to scan.');
-    }
-    if (connection === 'open') {
-      isConnected = true;
-      latestQR = null;
-      console.log('WhatsApp Connected via Turso!');
-    }
-    if (connection === 'close') {
-      isConnected = false;
-      setTimeout(startWhatsApp, 3000);
-    }
-  });
+    sock = makeWASocket({
+      version,
+      auth: state,
+      browser: Browsers.ubuntu('Chrome'),
+      syncFullHistory: false
+    });
+
+    sock.ev.on('creds.update', saveCreds);
+
+    sock.ev.on('connection.update', async ({ connection, lastDisconnect, qr }) => {
+      if (qr) {
+        failCount = 0;
+        latestQR = qr;
+        console.log('New QR generated. Open /qr in browser to scan.');
+      }
+      if (connection === 'open') {
+        failCount = 0;
+        isConnected = true;
+        latestQR = null;
+        console.log('WhatsApp Connected via Turso!');
+      }
+      if (connection === 'close') {
+        isConnected = false;
+        const statusCode = lastDisconnect?.error?.output?.statusCode;
+        failCount++;
+        console.log(`Connection closed (status=${statusCode}, failCount=${failCount})`);
+
+        // If logged out (401), blocked version (405), or repeated handshake failures (>= 3), wipe stale Turso session
+        if (
+          statusCode === DisconnectReason.loggedOut ||
+          statusCode === 405 ||
+          failCount >= 3
+        ) {
+          failCount = 0;
+          latestQR = null;
+          await clearTursoSession();
+        }
+
+        setTimeout(startWhatsApp, 3000);
+      }
+    });
+  } catch (err) {
+    console.error('startWhatsApp error:', err);
+    setTimeout(startWhatsApp, 5000);
+  }
 }
 
 startWhatsApp();
 
-app.get('/', (req, res) => res.json({ status: isConnected ? 'connected' : 'connecting' }));
+app.get('/', (req, res) => res.json({ status: isConnected ? 'connected' : 'connecting', hasQR: Boolean(latestQR) }));
+
+app.get('/reset', async (req, res) => {
+  try {
+    isConnected = false;
+    latestQR = null;
+    failCount = 0;
+    await clearTursoSession();
+    try { sock?.end(); } catch (_) {}
+    res.send('<h3>Turso WhatsApp session cleared! Redirecting to /qr in 3 seconds...</h3><script>setTimeout(()=>location.href="/qr",3000)</script>');
+  } catch (err) {
+    res.status(500).send('Reset error: ' + err.message);
+  }
+});
 
 app.get('/qr', (req, res) => {
   if (isConnected) {
